@@ -1,0 +1,753 @@
+#!/usr/bin/env python3
+"""task — Herdr 작업 위임 체계. 서브세션을 띄우고·기다리고·검토하고·병합하고·닫는다.
+
+파이썬 3 표준 라이브러리만 쓴다. 사용법: docs/usage.md
+경계: 상태 / git 도우미 / Runner / 명령 함수(cmd_*) / main
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+STAGES = ["인터뷰", "계획 승인 대기", "구현", "검토 대기", "수정 중", "병합됨", "닫힘"]
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,20}$")
+
+
+# ───────────────────────── 상태 ─────────────────────────
+
+def state_dir() -> Path:
+    env = os.environ.get("TASK_STATE_DIR")
+    return Path(env) if env else Path.home() / ".local" / "state" / "herdr-task"
+
+
+def make_id(repo: Path, slug: str, today: datetime.date) -> str:
+    """`<저장소 짧은 이름>-<MMDD>-<slug>`. a-z0-9-_ 만, 32자 이하."""
+    if not SLUG_RE.match(slug):
+        raise ValueError(f"짧은 이름은 소문자·숫자·하이픈 1–21자여야 합니다: {slug!r}")
+    short = re.sub(r"[^a-z0-9]", "", Path(repo).name.split("-")[0].lower())[:10] or "repo"
+    return f"{short}-{today:%m%d}-{slug}"[:32].rstrip("-")
+
+
+def _path(task_id: str) -> Path:
+    return state_dir() / f"{task_id}.json"
+
+
+def load(task_id: str) -> dict:
+    return json.loads(_path(task_id).read_text(encoding="utf-8"))
+
+
+def save(state: dict) -> None:
+    d = state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / f".{state['id']}.json.tmp"
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, _path(state["id"]))
+
+
+def list_states() -> list:
+    d = state_dir()
+    if not d.is_dir():
+        return []
+    out = []
+    for p in d.glob("*.json"):
+        if p.name.startswith("."):
+            continue
+        out.append(json.loads(p.read_text(encoding="utf-8")))
+    out.sort(key=lambda s: (s.get("created", ""), s["id"]))
+    return out
+
+
+def set_stage(state: dict, stage: str, now: str) -> None:
+    if stage not in STAGES:
+        raise ValueError(f"없는 단계: {stage!r} (가능: {', '.join(STAGES)})")
+    state["stage"] = stage
+    state.setdefault("history", []).append([stage, now])
+
+
+def archive(task_id: str, extra_files: list) -> Path:
+    dest = state_dir() / "archive" / task_id
+    dest.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(_path(task_id)), str(dest / f"{task_id}.json"))
+    for f in extra_files:
+        f = Path(f)
+        if f.exists():
+            shutil.move(str(f), str(dest / f.name))
+    return dest
+
+
+def now() -> str:
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+class TaskError(Exception):
+    """사용자에게 한 줄로 알릴 오류. main이 잡아 종료 코드 1로 낸다."""
+
+
+# ───────────────────────── git 도우미 ─────────────────────────
+
+def git(*args, cwd) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+
+
+def git_ok(*args, cwd) -> str:
+    r = git(*args, cwd=cwd)
+    if r.returncode != 0:
+        raise TaskError(f"git {' '.join(args)} 실패: {r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout
+
+
+def repo_toplevel(path: Path) -> Path:
+    r = git("rev-parse", "--show-toplevel", cwd=path)
+    if r.returncode != 0:
+        raise TaskError(f"git 저장소가 아닙니다: {path}")
+    return Path(r.stdout.strip())
+
+
+def main_is_clean(repo: Path) -> None:
+    """저장소 본 폴더가 main이고 깨끗한지. 아니면 TaskError.
+    `.claude/worktrees/` 아래 추적 안 하는 파일은 깨끗한 것으로 본다."""
+    branch = git_ok("branch", "--show-current", cwd=repo).strip()
+    if branch != "main":
+        raise TaskError(f"저장소 본 폴더가 main이 아닙니다 (지금: {branch or 'detached'}): {repo}")
+    dirty = [ln for ln in git_ok("status", "--porcelain", "-uall", cwd=repo).splitlines()
+             if not ln.startswith("?? .claude/worktrees/")]
+    if dirty:
+        raise TaskError("저장소 본 폴더에 커밋 안 한 변경이 있습니다:\n  " + "\n  ".join(dirty[:10]))
+
+
+# ───────────────────────── Runner ─────────────────────────
+
+class Runner:
+    """hc·herdr-app 같은 바깥 명령 실행. 시험에서는 가짜로 바꾼다."""
+
+    def run(self, argv, cwd=None, input=None) -> subprocess.CompletedProcess:
+        return subprocess.run([str(a) for a in argv], cwd=cwd, capture_output=True,
+                              text=True, input=input)
+
+
+def parse_json(text: str, what: str) -> dict:
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        raise TaskError(f"{what}의 출력을 읽을 수 없습니다: {text.strip()[:200]!r}")
+
+
+# ───────────────────────── task new ─────────────────────────
+
+TEMPLATES = {"feature": "task-feature", "fix": "task-fix"}
+
+
+def template_name(kind: str) -> str:
+    """kind의 템플릿 이름. 시험용으로 TASK_TEMPLATE_FEATURE / TASK_TEMPLATE_FIX로 바꿀 수 있다."""
+    return os.environ.get(f"TASK_TEMPLATE_{kind.upper()}") or TEMPLATES[kind]
+
+
+SETUP_HOOKS = [".task/setup.sh", ".huly/worktree-setup.sh", ".plane/worktree-setup.sh"]
+
+
+def space_name(title: str) -> str:
+    return title
+
+
+def run_setup_hook(runner, repo: Path, wt: Path) -> None:
+    for rel in SETUP_HOOKS:
+        hook = repo / rel
+        if hook.is_file():
+            argv = [str(hook), str(repo), str(wt)] if os.access(hook, os.X_OK) \
+                else ["bash", str(hook), str(repo), str(wt)]
+            r = runner.run(argv, cwd=wt)
+            if r.returncode != 0:
+                raise TaskError(f"준비 스크립트 {rel} 실패: {(r.stderr or r.stdout).strip()[:300]}")
+            return
+
+
+def cmd_new(args, runner) -> int:
+    owner = os.environ.get("HC_TERMINAL_ID")
+    if not owner:
+        raise TaskError("HC_TERMINAL_ID가 없습니다. Herdr 터미널(메인 세션)에서 실행하세요.")
+    job_file = Path(args.file)
+    if not job_file.is_file():
+        raise TaskError(f"작업 글 파일이 없습니다: {job_file}")
+    repo = repo_toplevel(Path(args.repo or os.getcwd()))
+    main_is_clean(repo)
+    task_id = make_id(repo, args.slug, datetime.date.today())
+    if _path(task_id).exists():
+        raise TaskError(f"이미 있는 작업입니다: {task_id}")
+    branch = f"task/{task_id}"
+    wt = repo / ".claude" / "worktrees" / f"task-{task_id}"
+    if wt.exists():
+        raise TaskError(f"작업 공간 자리가 이미 있습니다: {wt}")
+    if git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", cwd=repo).returncode == 0:
+        raise TaskError(f"브랜치가 이미 있습니다: {branch}")
+    base = git_ok("rev-parse", "main", cwd=repo).strip()
+
+    git_ok("worktree", "add", "-b", branch, str(wt), "main", cwd=repo)
+    space = None
+
+    def rollback():
+        if space:
+            runner.run(["herdr-app", "do", "space.close", "--id", space, "--confirmed", "true"])
+        git("worktree", "remove", "--force", str(wt), cwd=repo)
+        git("branch", "-D", branch, cwd=repo)
+
+    try:
+        run_setup_hook(runner, repo, wt)
+        r = runner.run(["herdr-app", "do", "space.new", "--name", space_name(args.title),
+                        "--folder", str(wt), "--focus", "false"])
+        if r.returncode != 0:
+            raise TaskError(f"스페이스를 만들지 못했습니다: {(r.stderr or r.stdout).strip()[:300]}")
+        space = parse_json(r.stdout, "herdr-app space.new").get("space")
+        if not space:
+            raise TaskError(f"space.new 결과에 space가 없습니다: {r.stdout.strip()[:200]}")
+        stage = "인터뷰" if args.kind == "feature" else "구현"
+        text = (job_file.read_text(encoding="utf-8").rstrip("\n")
+                + f"\n\n작업 id: {task_id}\n보고: task report {task_id} \"<한 줄>\"\n"
+                + f"단계: task stage {task_id} <단계>")
+        r = runner.run(["hc", "run", "--json", "--bg", "--outlive-parent", "--name", task_id,
+                        "--cwd", str(wt), "--label", f"herdr.space={space}",
+                        "--label", f"task.id={task_id}", "--label", f"task.stage={stage}",
+                        "--", template_name(args.kind), text])
+        if r.returncode != 0:
+            raise TaskError(f"서브세션을 띄우지 못했습니다: {(r.stderr or r.stdout).strip()[:300]}")
+        info = parse_json(r.stdout, "hc run")
+        if not info.get("address"):
+            raise TaskError(f"hc run 결과에 address가 없습니다: {r.stdout.strip()[:200]}")
+    except BaseException:
+        rollback()
+        raise
+
+    t = now()
+    state = {"id": task_id, "title": args.title, "kind": args.kind, "repo": str(repo),
+             "branch": branch, "worktree": str(wt), "base": base, "space": space,
+             "terminal": info["address"], "owner": owner, "item": args.item,
+             "stage": stage, "history": [[stage, t]], "report": str(wt / ".task" / "report.md"),
+             "plan": None, "needs_restart": False, "merged_commit": None, "pushed": False,
+             "created": t}
+    save(state)
+    print(f"작업 {task_id}")
+    print(f"  스페이스 {space} · 터미널 {info['address']} · 작업 공간 {wt}")
+    sent = (info.get("first_message") or {}).get("sent")
+    if sent is False:
+        print(f"경고: 작업 글이 전달되지 않았습니다. `hc read {info['address']}`로 확인하고 "
+              f"`task send {task_id} \"...\"`로 다시 보내세요.", file=sys.stderr)
+        return 3
+    return 0
+
+
+# ───────────────────────── 관리 명령 ─────────────────────────
+
+ACTIVE_ENDED = ("병합됨", "닫힘")
+
+
+def _terminal_state(info) -> str:
+    """hc get/ls가 주는 status는 문자열이거나 {state: ...}."""
+    st = (info or {}).get("status")
+    if isinstance(st, dict):
+        st = st.get("state")
+    return st or ""
+
+
+def send_when_free(runner, address: str, text: str, max_wait: float = None) -> bool:
+    """받는 터미널이 blocked(질문 창 등)이면 풀릴 때까지 기다렸다 보낸다.
+    막힌 창에 글을 쳐 넣지 않는다. 시간이 다 되면 False."""
+    if max_wait is None:
+        max_wait = float(os.environ.get("TASK_MAX_WAIT_SECONDS", 1800))
+    poll = float(os.environ.get("TASK_POLL_SECONDS", 5))
+    deadline = time.monotonic() + max_wait
+    while True:
+        r = runner.run(["hc", "get", address, "--json"])
+        if r.returncode != 0:
+            print(f"task: {address}를 읽지 못했습니다: {(r.stderr or r.stdout).strip()[:200]}", file=sys.stderr)
+            return False
+        if _terminal_state(parse_json(r.stdout, "hc get")) != "blocked":
+            s = runner.run(["hc", "send", address, text])
+            if s.returncode == 0:
+                return True
+            if s.returncode != 9:  # 9 = blocked(그 사이에 막힘): 계속 기다린다
+                print(f"task: {address}에 보내지 못했습니다: {(s.stderr or s.stdout).strip()[:200]}", file=sys.stderr)
+                return False
+        if time.monotonic() >= deadline:
+            print(f"task: {address}가 계속 막혀 있어 보내지 못했습니다(PM의 답이 필요한 상태).", file=sys.stderr)
+            return False
+        time.sleep(poll)
+
+
+def _load_or_fail(task_id: str) -> dict:
+    try:
+        return load(task_id)
+    except FileNotFoundError:
+        raise TaskError(f"없는 작업입니다: {task_id}")
+
+
+def cmd_stage(args, runner) -> int:
+    s = _load_or_fail(args.id)
+    set_stage(s, args.stage, now())
+    save(s)
+    r = runner.run(["hc", "label", s["terminal"], f"task.stage={args.stage}"])
+    if r.returncode != 0:  # 터미널이 이미 없을 수 있다: 상태 파일은 고쳤으니 알리기만
+        print(f"경고: 라벨을 못 고쳤습니다({(r.stderr or r.stdout).strip()[:120]})", file=sys.stderr)
+    print(f"{s['id']}: {args.stage}")
+    return 0
+
+
+def cmd_plan(args, runner) -> int:
+    """계획 문서 경로를 적는다(작업판의 [계획] 버튼). 작업 공간 기준 상대 경로도 받는다. 작업 공간 안의 있는 파일만."""
+    s = _load_or_fail(args.id)
+    wt = Path(s["worktree"]).resolve()
+    p = Path(args.path)
+    p = (p if p.is_absolute() else wt / p).resolve()
+    if not p.is_file():
+        raise TaskError(f"계획 문서가 없습니다: {p}")
+    if wt not in p.parents:
+        raise TaskError(f"작업 공간 밖의 파일입니다: {p}")
+    s["plan"] = str(p)
+    save(s)
+    print(f"{s['id']}: 계획 문서 {p}")
+    return 0
+
+
+def cmd_report(args, runner) -> int:
+    s = _load_or_fail(args.id)
+    set_stage(s, "검토 대기", now())
+    if args.restart:
+        s["needs_restart"] = True
+    save(s)
+    runner.run(["hc", "label", s["terminal"], "task.stage=검토 대기"])
+    text = f"[task {s['id']}] 넘김: {args.summary} — 보고서 {s['report']}"
+    if not send_when_free(runner, s["owner"], text):
+        return 1
+    print(f"{s['id']}: 검토 대기 — {s['owner']}에게 넘김")
+    return 0
+
+
+def cmd_send(args, runner) -> int:
+    s = _load_or_fail(args.id)
+    return 0 if send_when_free(runner, s["terminal"], args.text) else 1
+
+
+def cmd_adopt(args, runner) -> int:
+    owner = os.environ.get("HC_TERMINAL_ID")
+    if not owner:
+        raise TaskError("HC_TERMINAL_ID가 없습니다.")
+    s = _load_or_fail(args.id)
+    s["owner"] = owner
+    save(s)
+    print(f"{s['id']}: 주인 {owner}")
+    return 0
+
+
+def changed_files(state: dict) -> set:
+    """기준 커밋 대비 바뀐 파일(추적 안 하는 새 파일 포함). `.task/`는 뺀다."""
+    wt = Path(state["worktree"])
+    if not wt.is_dir():
+        return set()
+    names = set()
+    d = git("diff", "--name-only", state["base"], cwd=wt)
+    if d.returncode == 0:
+        names.update(d.stdout.splitlines())
+    u = git("ls-files", "--others", "--exclude-standard", cwd=wt)
+    if u.returncode == 0:
+        names.update(u.stdout.splitlines())
+    return {n for n in names if n and not n.startswith(".task/")}
+
+
+def _active(state: dict) -> bool:
+    return state.get("stage") not in ACTIVE_ENDED
+
+
+def task_view(state: dict, live: dict, changes: dict = None) -> dict:
+    """작업 하나의 보이는 모양. live: 주소 → hc ls의 터미널 정보."""
+    wt = Path(state["worktree"])
+    repo = Path(state["repo"])
+    info = live.get(state.get("terminal"))
+    if info is None or info.get("state") == "finished":
+        agent = "gone"
+    else:
+        agent = _terminal_state(info) or "unknown"
+    stage = state["stage"]
+    shown = "중단됨" if agent == "gone" and stage not in ACTIVE_ENDED else stage
+    ahead = behind = dirty = 0
+    if repo.is_dir() and git("rev-parse", "--verify", "-q", f"refs/heads/{state['branch']}", cwd=repo).returncode == 0:
+        c = git("rev-list", "--left-right", "--count", f"main...{state['branch']}", cwd=repo)
+        if c.returncode == 0:
+            behind, ahead = (int(x) for x in c.stdout.split())
+    if wt.is_dir():
+        st = git("status", "--porcelain", "-uall", cwd=wt)
+        dirty = sum(1 for ln in st.stdout.splitlines() if ln and not ln[3:].startswith(".task/"))
+    if changes is None:
+        changes = {o["id"]: changed_files(o) for o in list_states()
+                   if o["repo"] == state["repo"] and _active(o)}
+        changes.setdefault(state["id"], changed_files(state))
+    mine = changes.get(state["id"], set())
+    others = set()
+    for oid, files in changes.items():
+        if oid != state["id"]:
+            others |= files
+    return {"id": state["id"], "title": state["title"], "repo": state["repo"],
+            "stage": shown, "recorded_stage": stage, "agent": agent,
+            "ahead": ahead, "behind": behind, "dirty": dirty,
+            "overlap": sorted(mine & others) if _active(state) else [],
+            "item": state.get("item"), "space": state.get("space"),
+            "terminal": state.get("terminal"), "report": state.get("report"),
+            "plan": state.get("plan"), "worktree": state["worktree"]}
+
+
+def live_terminals(runner) -> dict:
+    r = runner.run(["hc", "ls", "--json"])
+    if r.returncode != 0:
+        raise TaskError(f"hc ls 실패: {(r.stderr or r.stdout).strip()[:200]}")
+    return {t["address"]: t for t in parse_json(r.stdout, "hc ls").get("terminals", [])}
+
+
+def all_views(runner) -> list:
+    live = live_terminals(runner)
+    states = list_states()
+    changes = {}
+    for s in states:
+        if _active(s):
+            changes.setdefault(s["repo"], {})[s["id"]] = changed_files(s)
+    return [task_view(s, live, changes.get(s["repo"], {}) if _active(s) else {}) for s in states]
+
+
+def cmd_ls(args, runner) -> int:
+    views = all_views(runner)
+    if args.json:
+        print(json.dumps(views, ensure_ascii=False))
+        return 0
+    if not views:
+        print("작업이 없습니다.")
+        return 0
+    repo = None
+    for v in views:
+        if v["repo"] != repo:
+            repo = v["repo"]
+            print(Path(repo).name)
+        extra = f" ⚠ 겹침 {', '.join(v['overlap'])}" if v["overlap"] else ""
+        item = f" [{v['item']}]" if v["item"] else ""
+        print(f"  {v['id']}  {v['title']}{item}  {v['stage']}  {v['agent']}  "
+              f"↑{v['ahead']} ↓{v['behind']} 변경 {v['dirty']}{extra}")
+    return 0
+
+
+def cmd_wait(args, runner) -> int:
+    """내가 주인인 작업의 단계·에이전트 상태가 바뀔 때까지 hc wait를 되풀이한다."""
+    me = os.environ.get("HC_TERMINAL_ID")
+
+    def snapshot():
+        return {s["id"]: (s["title"], s["stage"], _terminal_state(live_terminals(runner).get(s["terminal"])) or "gone")
+                for s in list_states() if s.get("owner") == me}
+
+    before = {}
+    live = live_terminals(runner)
+    for s in list_states():
+        if s.get("owner") == me:
+            before[s["id"]] = (s["title"], s["stage"], _terminal_state(live.get(s["terminal"])) or "gone")
+    while True:
+        runner.run(["hc", "wait", "--children", "any", "--json", "--timeout", "600"])
+        live = live_terminals(runner)
+        changed = []
+        after = {}
+        for s in list_states():
+            if s.get("owner") != me:
+                continue
+            cur = (s["title"], s["stage"], _terminal_state(live.get(s["terminal"])) or "gone")
+            after[s["id"]] = cur
+            old = before.get(s["id"])
+            if old and old != cur:
+                if old[2] != cur[2]:
+                    changed.append(f"{s['id']} {s['title']}: {old[2]} → {cur[2]}")
+                if old[1] != cur[1]:
+                    changed.append(f"{s['id']} {s['title']}: 단계 {old[1]} → {cur[1]}")
+        if changed:
+            print("\n".join(changed))
+            return 0
+        before = after
+
+
+# ───────────────────────── 마무리 명령 ─────────────────────────
+
+def _wt_dirty(state: dict) -> list:
+    """작업 공간의 커밋 안 한 변경(`.task/` 제외) 줄 목록."""
+    wt = Path(state["worktree"])
+    out = git_ok("status", "--porcelain", "-uall", cwd=wt)
+    return [ln for ln in out.splitlines() if ln and not ln[3:].startswith(".task/")]
+
+
+def cmd_review(args, runner) -> int:
+    s = _load_or_fail(args.id)
+    wt, repo = Path(s["worktree"]), Path(s["repo"])
+    if not wt.is_dir():
+        raise TaskError(f"작업 공간이 없습니다: {wt}")
+    print(f"== {s['id']} · {s['title']} · 단계 {s['stage']} ==")
+    report = Path(s["report"])
+    print("\n-- 보고서 --")
+    print(report.read_text(encoding="utf-8").rstrip() if report.is_file() else "(보고서 없음)")
+    print("\n-- 기준 커밋 대비 변경 --")
+    stat = git("diff", "--stat", s["base"], cwd=wt).stdout.rstrip()
+    print(stat or "(추적 중인 파일의 변경 없음)")
+    new = [f for f in git("ls-files", "--others", "--exclude-standard", cwd=wt).stdout.splitlines()
+           if not f.startswith(".task/")]
+    if new:
+        print("새 파일(추적 안 함): " + ", ".join(new))
+    behind = git("rev-list", "--count", f"{s['base']}..main", cwd=repo).stdout.strip() or "?"
+    print(f"\nmain이 앞선 커밋: {behind}개 (기준 {s['base'][:7]})")
+    print(f"커밋 안 한 변경: {len(_wt_dirty(s))}개")
+    view = task_view(s, live_terminals(runner))
+    print("겹치는 파일: " + (", ".join(view["overlap"]) if view["overlap"] else "없음"))
+    print("rerun.sh: " + ("있음 (task test " + s["id"] + ")" if (wt / ".task" / "rerun.sh").is_file() else "없음"))
+    return 0
+
+
+def _kill_port(port: int) -> None:
+    r = subprocess.run(["lsof", "-tiTCP:%d" % port, "-sTCP:LISTEN"], capture_output=True, text=True)
+    for pid in r.stdout.split():
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(int(pid), sig)
+            except (ProcessLookupError, ValueError):
+                break
+            time.sleep(0.2)
+
+
+def _interpreter(script: Path) -> list:
+    """rerun.sh 첫 줄(#!)의 해석기. 없으면 bash. 예: '#!/bin/zsh' → ['/bin/zsh'], '#!/usr/bin/env zsh' → ['/usr/bin/env', 'zsh']."""
+    with open(script, "rb") as f:
+        first = f.readline().decode("utf-8", "replace").strip()
+    return first[2:].split() if first.startswith("#!") and first[2:].strip() else ["bash"]
+
+
+def cmd_test(args, runner) -> int:
+    s = _load_or_fail(args.id)
+    wt = Path(s["worktree"])
+    script = wt / ".task" / "rerun.sh"
+    if not script.is_file():
+        raise TaskError(f"{script}가 없습니다. 서브세션에 rerun.sh를 남기라고 요청하세요.")
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    tmp = Path(tempfile.mkdtemp(prefix=f"task-{s['id']}-"))
+    ign = lambda: set(ln for ln in git("status", "--ignored", "--porcelain", "-uall", cwd=wt).stdout.splitlines()
+                      if ln.startswith("!!"))
+    before = ign()
+    env = dict(os.environ, TASK_PORT=str(port), TASK_TMP=str(tmp))
+    fd, logname = tempfile.mkstemp(prefix=f"task-{s['id']}-", suffix=".rerun.log")   # TASK_TMP 밖: rerun.sh가 trap으로 TASK_TMP를 통째로 지워도 남게
+    os.close(fd)
+    logf = Path(logname)
+    rc = 1
+    try:
+        with open(logf, "w") as lf:
+            proc = subprocess.Popen([*_interpreter(script), str(script)], cwd=wt, env=env, stdout=lf, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+            try:
+                rc = proc.wait(timeout=args.timeout)
+            except subprocess.TimeoutExpired:
+                print(f"task: rerun.sh가 {args.timeout}초 안에 끝나지 않아 끕니다.", file=sys.stderr)
+                rc = 124
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        _kill_port(port)
+        print(logf.read_text(errors="replace").rstrip())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        logf.unlink(missing_ok=True)
+    extra = sorted(ign() - before)
+    if extra:
+        print("시험이 작업 공간에 만든 무시 파일: " + ", ".join(ln[3:] for ln in extra))
+    print(f"rerun.sh 종료 코드 {rc} (포트 {port} 정리, 임시 폴더 삭제)")
+    return rc
+
+
+def cmd_sync(args, runner) -> int:
+    s = _load_or_fail(args.id)
+    if not _wt_dirty(s):
+        git_ok("merge", "--ff-only", "main", cwd=s["worktree"])
+        print(f"{s['id']}: 최신 main에 맞췄습니다.")
+        return 0
+    ok_ = send_when_free(runner, s["terminal"],
+                         "최신 main에 맞춰 주세요(`git merge --ff-only main`). 커밋 안 한 변경이 있어 메인이 직접 "
+                         "맞추지 못했습니다. 커밋하지 말고, 맞출 수 없으면 이유를 알려 주세요.")
+    return 0 if ok_ else 1
+
+
+def cmd_merge(args, runner) -> int:
+    s = _load_or_fail(args.id)
+    repo, wt = Path(s["repo"]), Path(s["worktree"])
+    msg = Path(args.message)
+    if not msg.is_file():
+        raise TaskError(f"커밋 메시지 파일이 없습니다: {msg}")
+    main_is_clean(repo)
+    git_ok("add", "-A", "--", ".", ":!.task", cwd=wt)
+    if git("diff", "--cached", "--quiet", cwd=wt).returncode != 0:
+        git_ok("commit", "-q", "-F", str(msg.resolve()), cwd=wt)
+    elif git_ok("rev-list", "--count", "main.." + s["branch"], cwd=repo).strip() == "0":
+        raise TaskError("병합할 변경이 없습니다.")
+    r = git("rebase", "main", cwd=wt)
+    if r.returncode != 0:
+        git("rebase", "--abort", cwd=wt)
+        raise TaskError("main 위로 rebase하다 충돌했습니다(중단함). 서브세션에 `task sync`/수정을 요청하세요:\n"
+                        + (r.stdout + r.stderr).strip()[:400])
+    git_ok("merge", "--ff-only", s["branch"], cwd=repo)
+    s["merged_commit"] = git_ok("rev-parse", "HEAD", cwd=repo).strip()
+    set_stage(s, "병합됨", now())
+    save(s)
+    runner.run(["hc", "label", s["terminal"], "task.stage=병합됨"])
+    print(f"{s['id']}: main에 병합됨 ({s['merged_commit'][:7]}). push는 하지 않았습니다(`task close`).")
+    if s.get("needs_restart"):
+        print("서버를 다시 켜야 합니다(PM에게 먼저 묻고, 저장소의 방법으로).")
+    return 0
+
+
+def cmd_close(args, runner) -> int:
+    s = _load_or_fail(args.id)
+    repo, wt = Path(s["repo"]), Path(s["worktree"])
+    merged = s["stage"] == "병합됨"
+    if not merged and not args.abandon:
+        raise TaskError(f"병합되지 않은 작업입니다(단계 {s['stage']}). 그만두려면 --abandon.")
+    dest = state_dir() / "archive" / s["id"]
+    if wt.is_dir():
+        if args.abandon:
+            git_ok("add", "-A", "--", ".", ":!.task", cwd=wt)
+            patch = git("diff", "--cached", "--binary", s["base"], cwd=wt)
+            if patch.returncode != 0:
+                raise TaskError(f"변경을 보관하지 못했습니다: {patch.stderr.strip()[:300]}")
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "work.patch").write_text(patch.stdout, encoding="utf-8")
+        else:
+            dirty = _wt_dirty(s)
+            if dirty:
+                raise TaskError("작업 공간에 커밋 안 한 변경이 있어 멈춥니다:\n  " + "\n  ".join(dirty[:10]))
+    if merged and not s.get("pushed") and not args.no_push:
+        if git("remote", "get-url", "origin", cwd=repo).returncode == 0:
+            r = runner.run(["git", "-C", str(repo), "push", "origin", "main"])
+            if r.returncode != 0:
+                raise TaskError(f"push 실패(작업은 그대로 둠): {(r.stderr or r.stdout).strip()[:300]}")
+            s["pushed"] = True
+            save(s)
+    t = s.get("terminal")
+    if t:
+        for argv in (["hc", "keep", t, "--off"], ["hc", "kill", t], ["hc", "rm", t]):
+            runner.run(argv)  # 이미 없으면 넘어간다
+    if s.get("space"):
+        runner.run(["herdr-app", "do", "space.close", "--id", s["space"], "--confirmed", "true"])
+    report = Path(s["report"])
+    dest.mkdir(parents=True, exist_ok=True)
+    if report.is_file():
+        shutil.copy2(report, dest / "report.md")
+    if wt.is_dir():
+        git_ok("worktree", "remove", "--force", str(wt), cwd=repo)
+    git("worktree", "prune", cwd=repo)
+    git_ok("branch", "-d" if merged else "-D", s["branch"], cwd=repo)
+    set_stage(s, "닫힘", now())
+    save(s)
+    archive(s["id"], [])
+    print(f"{s['id']}: 닫힘 — 보관 {dest}")
+    return 0
+
+
+def template_command(name: str) -> list:
+    d = Path(os.environ.get("TASK_TEMPLATE_DIR") or Path.home() / ".config" / "herdr-core" / "templates")
+    text = (d / f"{name}.md").read_text(encoding="utf-8")
+    m = re.match(r"---\n(.*?)\n---", text, re.S)
+    for ln in (m.group(1).splitlines() if m else []):
+        if ln.startswith("command:"):
+            return shlex.split(ln[len("command:"):].strip())
+    raise TaskError(f"템플릿 {name}에 command가 없습니다.")
+
+
+def cmd_resume(args, runner) -> int:
+    s = _load_or_fail(args.id)
+    r = runner.run(["hc", "get", s["terminal"], "--json"])
+    if r.returncode == 0 and parse_json(r.stdout, "hc get").get("state") == "live":
+        raise TaskError(f"서브세션 {s['terminal']}이 아직 살아 있습니다.")
+    cmd = template_command(template_name(s["kind"]))
+    r = runner.run(["hc", "run", "--json", "--bg", "--outlive-parent", "--name", s["id"],
+                    "--cwd", s["worktree"], "--label", f"herdr.space={s['space']}",
+                    "--label", f"task.id={s['id']}", "--label", f"task.stage={s['stage']}",
+                    "--", *cmd, "--continue"])
+    if r.returncode != 0:
+        raise TaskError(f"다시 잇지 못했습니다: {(r.stderr or r.stdout).strip()[:300]}")
+    runner.run(["hc", "rm", s["terminal"]])
+    s["terminal"] = parse_json(r.stdout, "hc run")["address"]
+    save(s)
+    print(f"{s['id']}: 다시 이었습니다 ({s['terminal']})")
+    return 0
+
+
+# ───────────────────────── main ─────────────────────────
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="task", description="Herdr 작업 위임 체계")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    n = sub.add_parser("new", help="작업 공간·스페이스·서브세션을 만든다")
+    n.add_argument("kind", choices=["feature", "fix"])
+    n.add_argument("slug")
+    n.add_argument("--title", required=True)
+    n.add_argument("--file", required=True)
+    n.add_argument("--repo")
+    n.add_argument("--item")
+    st = sub.add_parser("stage", help="단계를 바꾼다(라벨·상태 파일)")
+    st.add_argument("id")
+    st.add_argument("stage")
+    pl = sub.add_parser("plan", help="계획 문서 경로를 적는다(작업판 [계획] 버튼)")
+    pl.add_argument("id")
+    pl.add_argument("path")
+    rp = sub.add_parser("report", help="(서브세션) 검토 대기로 하고 주인에게 넘긴다")
+    rp.add_argument("id")
+    rp.add_argument("summary")
+    rp.add_argument("--restart", action="store_true", help="병합 뒤 서버 재시작이 필요하다")
+    sd = sub.add_parser("send", help="서브세션에 글을 보낸다(막혀 있으면 풀릴 때까지 기다림)")
+    sd.add_argument("id")
+    sd.add_argument("text")
+    ad = sub.add_parser("adopt", help="부른 터미널을 새 주인으로")
+    ad.add_argument("id")
+    ls = sub.add_parser("ls", help="작업 목록")
+    ls.add_argument("--json", action="store_true")
+    sub.add_parser("wait", help="내 작업에 변화가 생길 때까지 기다린다")
+    for name, h in (("review", "검토 준비: 보고서·diff 요약·뒤처짐·겹침"), ("test", "rerun.sh를 배정한 포트로 돌린다"),
+                    ("sync", "최신 main에 맞춘다"), ("resume", "사라진 서브세션을 다시 잇는다")):
+        x = sub.add_parser(name, help=h)
+        x.add_argument("id")
+        if name == "test":
+            x.add_argument("--timeout", type=int, default=600)
+    mg = sub.add_parser("merge", help="커밋 → main 위로 rebase → ff 병합(push 안 함)")
+    mg.add_argument("id")
+    mg.add_argument("--message", required=True)
+    cl = sub.add_parser("close", help="push·서브세션·스페이스·작업 공간·브랜치 정리")
+    cl.add_argument("id")
+    cl.add_argument("--abandon", action="store_true")
+    cl.add_argument("--no-push", action="store_true")
+    return p
+
+
+COMMANDS = {"new": cmd_new, "stage": cmd_stage, "plan": cmd_plan, "report": cmd_report, "send": cmd_send,
+            "adopt": cmd_adopt, "ls": cmd_ls, "wait": cmd_wait, "review": cmd_review, "test": cmd_test,
+            "sync": cmd_sync, "merge": cmd_merge, "close": cmd_close, "resume": cmd_resume}
+
+
+def main(argv=None, runner=None) -> int:
+    args = build_parser().parse_args(argv)
+    runner = runner or Runner()
+    try:
+        return COMMANDS[args.cmd](args, runner) or 0
+    except TaskError as e:
+        print(f"task: {e}", file=sys.stderr)
+        return 1
+    except ValueError as e:
+        print(f"task: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
